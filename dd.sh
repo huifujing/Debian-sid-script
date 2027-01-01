@@ -6,7 +6,7 @@ umask 077
 err(){ echo "Error: $*" >&2; exit 1; }
 mode=install
 if (( $# )); then
- [[ $# == 1 && $1 == --check ]] || err 'Usage: bash dd-sid-direct.sh [--check]'
+ [[ $# == 1 && $1 == --check ]] || err 'Usage: bash dd-sid-iso.sh [--check]'
  mode=check
 fi
 [[ $EUID == 0 ]] || err 'Root required'
@@ -20,10 +20,23 @@ grep -q 'source .*custom.cfg' "$cfg" && grep -q next_entry "$cfg" || err 'GRUB r
 env_before=$(grub-editenv - list)
 if grep -q '^next_entry=.' <<<"$env_before"; then err 'Pending one-shot boot detected'; fi
 case $(uname -m) in x86_64) architecture=amd64;; aarch64) architecture=arm64;; *) err 'Supported architectures: amd64/arm64';; esac
-disk=$(lsblk -dnpo NAME,TYPE | awk '$2=="disk"{print $1}')
-[[ $disk =~ ^/dev/(sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+)$ ]] || err 'Exactly one supported disk required'
 root=$(findmnt -no SOURCE /)
-[[ $(lsblk -dno TYPE "$root") == part && /dev/$(lsblk -dno PKNAME "$root") == "$disk" ]] || err 'Root must be a direct partition of the system disk'
+[[ $(lsblk -dno TYPE "$root") == part ]] || err 'Root must be a direct partition'
+disk=/dev/$(lsblk -dno PKNAME "$root")
+[[ $disk =~ ^/dev/(sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+)$ ]] || err 'Unsupported root disk'
+[[ $root =~ ^${disk}p?[0-9]+$ ]] || err 'Unexpected root partition name'
+root_uuid=$(findmnt -no UUID /)
+[[ $root_uuid =~ ^[a-fA-F0-9-]+$ ]] || err 'Missing root UUID'
+inventory=$(lsblk -dnpo NAME,TYPE)
+found=no
+while read -r dev kind; do
+ [[ $kind == disk ]] || continue
+ if [[ $dev == "$disk" ]]; then found=yes; continue; fi
+ [[ $(lsblk -dno FSTYPE "$dev") == iso9660 ]] || err "Extra non-ISO or unknown disk: $dev"
+ echo "Ignoring ISO media: $dev"
+done <<<"$inventory"
+[[ $found == yes ]] || err 'Root disk not found'
+echo "Root partition: $root | Installation disk: $disk"
 [[ $(findmnt -no FSTYPE -T /boot) == ext4 ]] || err 'Required: ext4 /boot'
 uuid=$(findmnt -no UUID -T /boot)
 [[ $uuid =~ ^[a-fA-F0-9-]+$ ]] || err 'Missing boot UUID'
@@ -280,7 +293,14 @@ EOF
 fi
 cat >guard.sh <<EOF
 set -e
-test "\$(list-devices disk)" = "$disk"
+disks=\$(list-devices disk)
+found=no
+for dev in \$disks; do
+ if [ "\$dev" = "$disk" ]; then found=yes; continue; fi
+ blkid "\$dev" | grep -Fq ' TYPE="iso9660"' || exit 1
+done
+test "\$found" = yes
+blkid "$root" | grep -Fq ' UUID="$root_uuid"' || exit 1
 test "\$(cat /sys/class/block/${disk##*/}/size)" = "$(cat /sys/class/block/${disk##*/}/size)"
 nic=
 for f in /sys/class/net/*/address; do
