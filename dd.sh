@@ -6,7 +6,7 @@ umask 077
 err(){ echo "Error: $*" >&2; exit 1; }
 mode=install
 if (( $# )); then
- [[ $# == 1 && ( $1 == --check || $1 == --recover ) ]] || err 'Usage: bash dd-sid-ra.sh [--check|--recover]'
+ [[ $# == 1 && ( $1 == --check || $1 == --recover ) ]] || err 'Usage: bash dd-sid-swap.sh [--check|--recover]'
  mode=${1#--}
 fi
 [[ $EUID == 0 ]] || err 'Root required'
@@ -78,13 +78,27 @@ disk=/dev/$(lsblk -dno PKNAME "$root")
 [[ $root =~ ^${disk}p?[0-9]+$ ]] || err 'Unexpected root partition name'
 root_uuid=$(findmnt -no UUID /)
 [[ $root_uuid =~ ^[a-fA-F0-9-]+$ ]] || err 'Missing root UUID'
+swap_disk= swap_uuid=
 inventory=$(lsblk -dnpo NAME,TYPE)
 found=no
 while read -r dev kind; do
  [[ $kind == disk ]] || continue
  if [[ $dev == "$disk" ]]; then found=yes; continue; fi
- [[ $(lsblk -dno FSTYPE "$dev") == iso9660 ]] || err "Extra non-ISO or unknown disk: $dev"
- echo "Ignoring ISO media: $dev"
+ if [[ $(lsblk -dno FSTYPE "$dev") == iso9660 ]]; then
+  echo "Ignoring ISO media: $dev"
+  continue
+ fi
+ [[ -z $swap_disk && $dev =~ ^/dev/sd[a-z]+$ ]] || err "Unexpected disk: $dev"
+ layout=$(lsblk -nrpo NAME,TYPE,FSTYPE "$dev")
+ [[ $(awk 'END{print NR}' <<<"$layout") == 2 &&
+    $(awk 'NR==1{print NF,$1,$2}' <<<"$layout") == "2 $dev disk" &&
+    $(awk 'NR==2{print $1,$2,$3}' <<<"$layout") == "${dev}1 part swap" ]] ||
+  err "Extra disk is not a single swap partition: $dev"
+ swap_disk=$dev
+ swap_uuid=$(lsblk -dno UUID "${dev}1")
+ [[ $swap_uuid =~ ^[a-fA-F0-9-]{36}$ && -e /sys/class/block/${dev##*/}/device/delete ]] ||
+  err "Cannot safely isolate swap disk: $dev"
+ echo "Preserving swap disk $dev (installer only: temporarily detach; no automatic activation)"
 done <<<"$inventory"
 [[ $found == yes ]] || err 'Root disk not found'
 echo "Root partition: $root | Installation disk: $disk"
@@ -351,6 +365,32 @@ EOF
 fi
 cat >guard.sh <<EOF
 set -e
+blkid "$root" | grep -Fq ' UUID="$root_uuid"' || exit 1
+test "\$(cat /sys/class/block/${disk##*/}/size)" = "$(cat /sys/class/block/${disk##*/}/size)"
+swapdisk="$swap_disk"
+if [ -n "\$swapdisk" ]; then
+ test "\$swapdisk" != "$disk"
+ name=\${swapdisk##*/}
+ sys=/sys/class/block/\$name
+ set -- "\$sys"/"\$name"*/partition
+ test "\$#" = 1
+ test "\$1" = "\$sys/\${name}1/partition"
+ test -f "\$1"
+ meta=\$(blkid "\${swapdisk}1")
+ echo "\$meta" | grep -Fq ' TYPE="swap"'
+ echo "\$meta" | grep -Fq ' UUID="$swap_uuid"'
+ if grep -q "^\$swapdisk" /proc/swaps || grep -q "^\$swapdisk" /proc/mounts; then exit 1; fi
+ for holder in "\$sys"/holders/* "\$sys"/"\${name}1"/holders/*; do
+  test ! -e "\$holder" || exit 1
+ done
+ test -w "\$sys/device/delete"
+ echo 1 >"\$sys/device/delete"
+ for n in 1 2 3 4 5; do
+  test -e "\$sys" || break
+  sleep 1
+ done
+ test ! -e "\$sys"
+fi
 disks=\$(list-devices disk)
 found=no
 for dev in \$disks; do
@@ -358,8 +398,6 @@ for dev in \$disks; do
  blkid "\$dev" | grep -Fq ' TYPE="iso9660"' || exit 1
 done
 test "\$found" = yes
-blkid "$root" | grep -Fq ' UUID="$root_uuid"' || exit 1
-test "\$(cat /sys/class/block/${disk##*/}/size)" = "$(cat /sys/class/block/${disk##*/}/size)"
 nic=
 for f in /sys/class/net/*/address; do
  if grep -qx '$mac' "\$f"; then nic=\${f%/address}; nic=\${nic##*/}; fi
