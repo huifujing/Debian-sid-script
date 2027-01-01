@@ -6,7 +6,7 @@ umask 077
 err(){ echo "Error: $*" >&2; exit 1; }
 mode=install
 if (( $# )); then
- [[ $# == 1 && ( $1 == --check || $1 == --recover ) ]] || err 'Usage: bash dd-sid-swap.sh [--check|--recover]'
+ [[ $# == 1 && ( $1 == --check || $1 == --recover ) ]] || err 'Usage: bash dd-sid-ipv6.sh [--check|--recover]'
  mode=${1#--}
 fi
 [[ $EUID == 0 ]] || err 'Root required'
@@ -114,9 +114,7 @@ mac=$(cat "/sys/class/net/$iface/address")
 [[ $mac =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]] || err 'Invalid MAC address'
 v4=$(ip -o -4 addr show dev "$iface" scope global | awk '{print $4}')
 global6=$(ip -o -6 addr show dev "$iface" scope global)
-v6=$(printf '%s\n' "$global6" | awk '!/temporary|deprecated|tentative|dadfailed/{print $4}')
 gw4=$(route_field via <<<"$r4")
-gw6=$(route_field via <<<"$r6")
 [[ -n $v4 && -n $gw4 ]] || err 'Installation requires IPv4 and a gateway'
 # Address fields come from iproute2. Reject multiple addresses or routes.
 ipv4_number(){
@@ -133,14 +131,29 @@ prefix=${v4##*/}
 addr=$(ipv4_number "${v4%/*}") || err 'Expected one IPv4 address'
 gateway=$(ipv4_number "$gw4") || err 'Expected one IPv4 gateway'
 (( gateway != addr && gateway > 0 && gateway < 0xe0000000 )) || err 'Invalid IPv4 gateway'
-if [[ -z $global6 && -n $r6 ]]; then
- if ! awk 'NF && $0 !~ /[[:space:]]proto ra([[:space:]]|$)/ {exit 1}' <<<"$r6"; then
-  err 'IPv6 default route without a global address is not RA-managed'
+v6=
+gw6=
+ra_only=yes
+if ! awk 'NF && $0 !~ /[[:space:]]proto ra([[:space:]]|$)/ {exit 1}' <<<"$r6"; then ra_only=no; fi
+if [[ -n $global6 || -n $r6 ]]; then
+ printf 'IPv6 addresses on %s:\n%s\nDefault routes:\n%s\n' "$iface" "${global6:-none}" "${r6:-none}"
+ v6=$(awk '!/temporary|deprecated|tentative|dadfailed/ && NF && !seen[$4]++ {print $4}' <<<"$global6")
+ if [[ -z $v6 ]]; then
+  [[ $ra_only == yes && -n $r6 && -z $global6 ]] || err 'No stable IPv6 address. Check address flags and routing before installing.'
+  echo 'RA only. No static IPv6 address will be written.'
+ else
+  while read -r addr6; do
+   [[ $addr6 =~ ^[[:xdigit:]:]+/([0-9]|[1-9][0-9]|1[01][0-9]|12[0-8])$ ]] || err 'Unexpected IPv6 prefix'
+  done <<<"$v6"
+  gw6=$(route_field via <<<"$r6" | sort -u)
+  if [[ $gw6 == *$'\n'* ]]; then
+   selected=$(ip -6 route get 2606:4700:4700::1111 2>/dev/null) || err 'Cannot resolve preferred IPv6 route'
+   via=$(route_field via <<<"$selected")
+   [[ -n $via && $(route_field dev <<<"$selected") == "$iface" ]] && grep -Fxq "$via" <<<"$gw6" || err 'IPv6 route does not match default gateways'
+   gw6=$via
+  fi
+  [[ $gw6 =~ ^[[:xdigit:]:]+$ && $gw6 == *:* ]] || err 'Global IPv6 present but no usable default gateway. Check ip -6 route show default.'
  fi
- echo 'No global IPv6 address. Installing over IPv4 with IPv6 router advertisements enabled.'
- gw6=
-elif [[ -n $global6 || -n $gw6 ]]; then
- [[ $v6 =~ ^[[:xdigit:]:]+/([0-9]|[1-9][0-9]|1[01][0-9]|12[0-8])$ && $gw6 =~ ^[[:xdigit:]:]+$ && $gw6 == *:* ]] || err 'Expected one IPv6 address and gateway'
 fi
 bits=$(( (0xffffffff << (32-prefix)) & 0xffffffff ))
 printf -v mask '%d.%d.%d.%d' "$((bits>>24))" "$((bits>>16&255))" "$((bits>>8&255))" "$((bits&255))"
@@ -434,9 +447,10 @@ Gateway=$gw4
 GatewayOnLink=yes
 EOF
 if [[ -n $v6 ]]; then
+ while read -r addr6; do
+  printf '[Address]\nAddress=%s\n' "$addr6" >>sid.network
+ done <<<"$v6"
  cat >>sid.network <<EOF
-[Address]
-Address=$v6
 [Route]
 Destination=::/0
 Gateway=$gw6
