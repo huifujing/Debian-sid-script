@@ -241,7 +241,7 @@ save_preseed << 'EOF'
 tasksel tasksel/first multiselect ssh-server
 EOF
 
-install="openssh-server systemd-resolved ca-certificates iproute2 curl wget sudo screen zip unzip tar vnstat nftables dnsutils"
+install="openssh-server systemd-resolved ca-certificates iproute2 curl wget sudo libpam-systemd screen cron zip unzip tar vnstat nftables dnsutils"
 
 [ -n "$install" ] && echo "d-i pkgsel/include string $install" | save_preseed
 [ -n "$upgrade" ]  && echo "d-i pkgsel/upgrade select $upgrade"  | save_preseed
