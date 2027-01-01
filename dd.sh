@@ -6,7 +6,7 @@ umask 077
 err(){ echo "Error: $*" >&2; exit 1; }
 mode=install
 if (( $# )); then
- [[ $# == 1 && ( $1 == --check || $1 == --recover ) ]] || err 'Usage: bash dd-sid-autorecover.sh [--check|--recover]'
+ [[ $# == 1 && ( $1 == --check || $1 == --recover ) ]] || err 'Usage: bash dd-sid-ra.sh [--check|--recover]'
  mode=${1#--}
 fi
 [[ $EUID == 0 ]] || err 'Root required'
@@ -99,7 +99,8 @@ iface=$(printf '%s\n' "$r4" "$r6" | route_field dev | sort -u)
 mac=$(cat "/sys/class/net/$iface/address")
 [[ $mac =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]] || err 'Invalid MAC address'
 v4=$(ip -o -4 addr show dev "$iface" scope global | awk '{print $4}')
-v6=$(ip -o -6 addr show dev "$iface" scope global | awk '!/temporary|deprecated|tentative|dadfailed/{print $4}')
+global6=$(ip -o -6 addr show dev "$iface" scope global)
+v6=$(printf '%s\n' "$global6" | awk '!/temporary|deprecated|tentative|dadfailed/{print $4}')
 gw4=$(route_field via <<<"$r4")
 gw6=$(route_field via <<<"$r6")
 [[ -n $v4 && -n $gw4 ]] || err 'Installation requires IPv4 and a gateway'
@@ -118,7 +119,13 @@ prefix=${v4##*/}
 addr=$(ipv4_number "${v4%/*}") || err 'Expected one IPv4 address'
 gateway=$(ipv4_number "$gw4") || err 'Expected one IPv4 gateway'
 (( gateway != addr && gateway > 0 && gateway < 0xe0000000 )) || err 'Invalid IPv4 gateway'
-if [[ -n $v6 || -n $gw6 ]]; then
+if [[ -z $global6 && -n $r6 ]]; then
+ if ! awk 'NF && $0 !~ /[[:space:]]proto ra([[:space:]]|$)/ {exit 1}' <<<"$r6"; then
+  err 'IPv6 default route without a global address is not RA-managed'
+ fi
+ echo 'No global IPv6 address. Installing over IPv4 with IPv6 router advertisements enabled.'
+ gw6=
+elif [[ -n $global6 || -n $gw6 ]]; then
  [[ $v6 =~ ^[[:xdigit:]:]+/([0-9]|[1-9][0-9]|1[01][0-9]|12[0-8])$ && $gw6 =~ ^[[:xdigit:]:]+$ && $gw6 == *:* ]] || err 'Expected one IPv6 address and gateway'
 fi
 bits=$(( (0xffffffff << (32-prefix)) & 0xffffffff ))
