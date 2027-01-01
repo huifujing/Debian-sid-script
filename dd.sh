@@ -6,8 +6,8 @@ umask 077
 err(){ echo "Error: $*" >&2; exit 1; }
 mode=install
 if (( $# )); then
- [[ $# == 1 && $1 == --check ]] || err 'Usage: bash dd-sid-iso.sh [--check]'
- mode=check
+ [[ $# == 1 && ( $1 == --check || $1 == --recover ) ]] || err 'Usage: bash dd-sid-autorecover.sh [--check|--recover]'
+ mode=${1#--}
 fi
 [[ $EUID == 0 ]] || err 'Root required'
 for c in ip lsblk findmnt curl gzip cpio sha256sum grub-reboot grub-script-check grub-mkrelpath grub-editenv reboot cmp; do
@@ -16,7 +16,58 @@ done
 cfg=/boot/grub/grub.cfg
 [[ -s $cfg && ! -e /etc/default/grub.d/zz-debi.cfg ]] || err 'Check GRUB and remove obsolete installer overrides first'
 grep -q 'source .*custom.cfg' "$cfg" && grep -q next_entry "$cfg" || err 'GRUB requires custom.cfg and one-shot boot support'
-[[ ! -e /boot/grub/custom.cfg ]] || err 'Refusing to overwrite custom.cfg'
+custom=/boot/grub/custom.cfg
+dir=/boot/sid-once
+recover_previous(){
+ local state backup present=no
+ state=$(grub-editenv - list)
+ if grep -E '^next_entry=.' <<<"$state" | grep -vx 'next_entry=sid-once' >/dev/null; then
+  err 'Another one-shot boot is pending. No changes made.'
+ fi
+ if [[ -e $custom || -L $custom || -e $dir || -L $dir ]]; then
+  present=yes
+ [[ ! -L $dir/linux && ! -L $dir/initrd.gz && -f $custom && ! -L $custom && -d $dir && ! -L $dir && -f $dir/linux && -f $dir/initrd.gz ]] || err 'Incomplete installer files. Inspect /boot manually'
+ [[ $(wc -l <"$custom") == 5 ]] &&
+ grep -Fxq "menuentry 'Debian sid installer' --id sid-once {" "$custom" &&
+ grep -Eq '^    search --no-floppy --fs-uuid --set=root [a-fA-F0-9-]+$' "$custom" &&
+ grep -Eq '^    linux (/boot)?/sid-once/linux auto=true priority=critical interface=auto BOOTIF=01-[a-f0-9-]+$' "$custom" &&
+ grep -Eq '^    initrd (/boot)?/sid-once/initrd.gz$' "$custom" &&
+ grep -Fxq '}' "$custom" || err 'Unrecognized custom.cfg. Leaving files untouched'
+ fi
+ if grep -qx 'next_entry=sid-once' <<<"$state"; then
+  grub-editenv - unset next_entry
+  state=$(grub-editenv - list)
+  if grep -q '^next_entry=.' <<<"$state"; then err 'Could not clear the previous boot entry'; fi
+  echo 'Cleared previous sid-once boot request.'
+ fi
+ if [[ $present == no ]]; then return 0; fi
+ backup=$(mktemp -d /boot/sid-backup.XXXXXX)
+ mv "$custom" "$backup/"
+ if ! mv "$dir" "$backup/"; then
+  mv "$backup/custom.cfg" "$custom"
+  err 'Backup failed. Installation stopped.'
+ fi
+ echo "Previous installer backed up to $backup"
+}
+if [[ $mode != check ]]; then
+ recover_previous
+ if [[ $mode == recover ]]; then echo 'Recovery complete. No reboot requested.'; exit 0; fi
+fi
+wait_for_apt(){
+ local n file name busy
+ for ((n=0;n<120;n++)); do
+  busy=no
+  for file in /proc/[0-9]*/comm; do
+   read -r name 2>/dev/null <"$file" || continue
+   case "$name" in apt|apt-get|dpkg|dpkg-deb) busy=yes; break;; esac
+  done
+  [[ $busy == yes ]] || return 0
+  if (( n % 6 == 0 )); then echo "Waiting for $name to finish..."; fi
+  sleep 5
+ done
+ err 'Package manager still busy after 10 minutes. No reboot requested.'
+}
+[[ ! -e $custom && ! -L $custom ]] || err 'Refusing to overwrite custom.cfg'
 env_before=$(grub-editenv - list)
 if grep -q '^next_entry=.' <<<"$env_before"; then err 'Pending one-shot boot detected'; fi
 case $(uname -m) in x86_64) architecture=amd64;; aarch64) architecture=arm64;; *) err 'Supported architectures: amd64/arm64';; esac
@@ -241,7 +292,7 @@ save_preseed << 'EOF'
 tasksel tasksel/first multiselect ssh-server
 EOF
 
-install="openssh-server systemd-resolved ca-certificates iproute2 curl wget sudo libpam-systemd screen cron zip unzip tar vnstat nftables dnsutils"
+install="ca-certificates libpam-systemd wget curl screen cron zip unzip tar vnstat nftables dnsutils sudo"
 
 [ -n "$install" ] && echo "d-i pkgsel/include string $install" | save_preseed
 [ -n "$upgrade" ]  && echo "d-i pkgsel/upgrade select $upgrade"  | save_preseed
@@ -458,11 +509,18 @@ dir=/boot/sid-once
 [[ ! -e $dir ]] || err "$dir already exists"
 (( $(df -Pk /boot | awk 'END{print $4}') > $(du -ck linux initrd.gz | awk 'END{print $1}') + 32768 )) || err '/boot has insufficient free space'
 if [[ $mode == check ]]; then echo 'Checks passed. Boot settings unchanged.'; exit 0; fi
+wait_for_apt
 echo "WARNING: Rebooting automatically for a destructive Debian sid installation on $disk."
 armed=no
+created=no
 cleanup(){
  if [[ $armed == yes ]]; then
-  grub-editenv - unset next_entry || echo 'WARNING: Check GRUB before reboot!' >&2
+  if ! grub-editenv - unset next_entry; then echo 'WARNING: Check GRUB before reboot!' >&2; return 1; fi
+ fi
+ if [[ $created == yes ]]; then
+  if cmp -s entry "$custom"; then rm -f "$custom"; fi
+  rm -f "$dir/linux" "$dir/initrd.gz"
+  rmdir "$dir" || :
  fi
  rm -rf -- "$work"
 }
@@ -470,6 +528,7 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
 mkdir "$dir"
+created=yes
 cp linux initrd.gz "$dir/"
 path=$(grub-mkrelpath "$dir")
 [[ $path =~ ^/[a-zA-Z0-9_/-]+$ ]] || err 'Unexpected GRUB path'
@@ -484,11 +543,12 @@ grub-script-check entry
 cp entry /boot/grub/custom.cfg
 cmp linux "$dir/linux"
 cmp initrd.gz "$dir/initrd.gz"
+wait_for_apt
 armed=yes
 grub-reboot sid-once
 grub-editenv - list | grep -qx 'next_entry=sid-once'
 sync
-reboot || err 'Reboot failed'
-armed=no
+reboot || err 'Reboot refused. Check systemd-inhibit --list before retrying.'
+created=no armed=no
 }
 main "$@"
