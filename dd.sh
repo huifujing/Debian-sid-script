@@ -1,176 +1,94 @@
-#!/bin/sh
-# shellcheck shell=dash
-
-set -eu
-
-err() {
-    printf "\nError: %s.\n" "$1" 1>&2
-    exit 1
+#!/bin/bash
+set -Eeuo pipefail
+export LC_ALL=C
+main(){
+umask 077
+err(){ echo "Error: $*" >&2; exit 1; }
+mode=install
+if (( $# )); then
+ [[ $# == 1 && $1 == --check ]] || err 'Usage: bash dd-sid-direct.sh [--check]'
+ mode=check
+fi
+[[ $EUID == 0 ]] || err 'Root required'
+for c in ip lsblk findmnt curl gzip cpio sha256sum grub-reboot grub-script-check grub-mkrelpath grub-editenv reboot cmp; do
+ command -v "$c" >/dev/null || err "Missing command: $c"
+done
+cfg=/boot/grub/grub.cfg
+[[ -s $cfg && ! -e /etc/default/grub.d/zz-debi.cfg ]] || err 'Check GRUB and remove obsolete installer overrides first'
+grep -q 'source .*custom.cfg' "$cfg" && grep -q next_entry "$cfg" || err 'GRUB requires custom.cfg and one-shot boot support'
+[[ ! -e /boot/grub/custom.cfg ]] || err 'Refusing to overwrite custom.cfg'
+env_before=$(grub-editenv - list)
+if grep -q '^next_entry=.' <<<"$env_before"; then err 'Pending one-shot boot detected'; fi
+case $(uname -m) in x86_64) architecture=amd64;; aarch64) architecture=arm64;; *) err 'Supported architectures: amd64/arm64';; esac
+disk=$(lsblk -dnpo NAME,TYPE | awk '$2=="disk"{print $1}')
+[[ $disk =~ ^/dev/(sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+)$ ]] || err 'Exactly one supported disk required'
+root=$(findmnt -no SOURCE /)
+[[ $(lsblk -dno TYPE "$root") == part && /dev/$(lsblk -dno PKNAME "$root") == "$disk" ]] || err 'Root must be a direct partition of the system disk'
+[[ $(findmnt -no FSTYPE -T /boot) == ext4 ]] || err 'Required: ext4 /boot'
+uuid=$(findmnt -no UUID -T /boot)
+[[ $uuid =~ ^[a-fA-F0-9-]+$ ]] || err 'Missing boot UUID'
+route_field(){ awk -v key="$1" '{for(i=1;i<NF;i++) if($i==key) print $(i+1)}'; }
+r4=$(ip -4 route show default)
+r6=$(ip -6 route show default)
+iface=$(printf '%s\n' "$r4" "$r6" | route_field dev | sort -u)
+[[ $iface =~ ^[a-zA-Z0-9_-]+$ && -e /sys/class/net/$iface/device ]] || err 'A single default interface with a device is required'
+mac=$(cat "/sys/class/net/$iface/address")
+[[ $mac =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]] || err 'Invalid MAC address'
+v4=$(ip -o -4 addr show dev "$iface" scope global | awk '{print $4}')
+v6=$(ip -o -6 addr show dev "$iface" scope global | awk '!/temporary|deprecated|tentative|dadfailed/{print $4}')
+gw4=$(route_field via <<<"$r4")
+gw6=$(route_field via <<<"$r6")
+[[ -n $v4 && -n $gw4 ]] || err 'Installation requires IPv4 and a gateway'
+# Address fields come from iproute2. Reject multiple addresses or routes.
+ipv4_number(){
+ local part value=0
+ [[ $1 =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+ for part in ${1//./ }; do
+  (( 10#$part <= 255 )) || return 1
+  value=$(( (value << 8) | 10#$part ))
+ done
+ echo "$value"
 }
-
-command_exists() {
-    command -v "$1" > /dev/null 2>&1
-}
-
-download() {
-    if command_exists wget; then
-        wget -O "$2" "$1"
-    elif command_exists curl; then
-        curl -fL "$1" -o "$2"
-    elif command_exists busybox && busybox wget --help > /dev/null 2>&1; then
-        busybox wget -O "$2" "$1"
-    else
-        err 'Cannot find "wget", "curl" or "busybox wget" to download files'
-    fi
-}
-
-# 纯 shell 实现 ipcalc -m（CIDR -> 点分十进制掩码）
-cidr_to_netmask() {
-    cidr="${1#*/}"
-    mask=0
-    i=0
-    while [ "$i" -lt "$cidr" ]; do
-        mask=$(( mask | ( 1 << (31 - i) ) ))
-        i=$(( i + 1 ))
-    done
-    printf '%d.%d.%d.%d\n' \
-        $(( (mask >> 24) & 255 )) \
-        $(( (mask >> 16) & 255 )) \
-        $(( (mask >>  8) & 255 )) \
-        $(( mask         & 255 ))
-}
-
-set_security_archive() {
-    case $suite in
-        sid|unstable|trixie|testing)
-            security_archive=''
-            ;;
-        *)
-            err "Unsupported suite: $suite"
-    esac
-}
-
-set_daily_d_i() {
-    # 不再依赖此函数决定下载地址，仅为兼容保留
-    case $suite in
-        sid|unstable|trixie|testing)
-            daily_d_i=true
-            ;;
-        *)
-            err "Unsupported suite: $suite"
-    esac
-}
-
-set_suite() {
-    suite=$1
-    set_daily_d_i
-    set_security_archive
-}
-
-# ── 基础配置 ──────────────────────────────
-interface=$(ip route | awk '/default/ {print $5; exit}')
-ip=$(ip -4 addr show "$interface" | awk '/inet / {print $2; exit}')
-gateway=$(ip route | awk '/default/ {print $3; exit}')
-dns='1.1.1.1'
+prefix=${v4##*/}
+[[ $v4 == */* && $prefix =~ ^([0-9]|[12][0-9]|3[0-2])$ ]] || err 'Expected one IPv4 prefix'
+addr=$(ipv4_number "${v4%/*}") || err 'Expected one IPv4 address'
+gateway=$(ipv4_number "$gw4") || err 'Expected one IPv4 gateway'
+(( gateway != addr && gateway > 0 && gateway < 0xe0000000 )) || err 'Invalid IPv4 gateway'
+if [[ -n $v6 || -n $gw6 ]]; then
+ [[ $v6 =~ ^[[:xdigit:]:]+/([0-9]|[1-9][0-9]|1[01][0-9]|12[0-8])$ && $gw6 =~ ^[[:xdigit:]:]+$ && $gw6 == *:* ]] || err 'Expected one IPv6 address and gateway'
+fi
+bits=$(( (0xffffffff << (32-prefix)) & 0xffffffff ))
+printf -v mask '%d.%d.%d.%d' "$((bits>>24))" "$((bits>>16&255))" "$((bits>>8&255))" "$((bits&255))"
+special=0
+if (( prefix >= 31 || ((addr ^ gateway) & bits) != 0 )); then special=1; fi
+if [[ $special == 1 ]]; then
+ echo "Routed IPv4: $v4 via $gw4 on $iface"
+ ip -4 route get 1.1.1.1 from "${v4%/*}" | grep -F "via $gw4 dev $iface" >/dev/null || err 'Source route does not match default gateway'
+fi
+dns=$(awk '/^nameserver / && $2 ~ /^[0-9.]+$/ && $2 !~ /^127\./ {print $2;exit}' /etc/resolv.conf)
+dns=${dns:-1.1.1.1}
+echo "Debian sid | ERASE TARGET $disk | $iface $mac | $v4 via $gw4 | IPv6 ${v6:-RA} $gw6 | DNS $dns"
+suite=sid
 ntp=time.cloudflare.com
 ssh_port=122
-set_suite sid                         # ★ Debian sid
 mirror_protocol=http
 mirror_host=deb.debian.org
 mirror_directory=/debian
 mirror_proxy=
 password_hash='$5$bvf6qpkFZ7KLOFrr$ztpdLRhznACEkZxaiBZvNY1QbDnOtWRqO5egLeTmnE8'
 timezone=UTC
-
-# 健壮的磁盘检测（NVMe / LVM / mdraid）
-detect_disk() {
-    root_dev=$(awk '$2 == "/" {print $1}' /proc/mounts | tail -n1)
-
-    if echo "$root_dev" | grep -q '^/dev/dm-'; then
-        dm_name=$(basename "$root_dev")
-        slave=$(ls "/sys/block/$dm_name/slaves/" 2>/dev/null | head -n1)
-        [ -n "$slave" ] && root_dev="/dev/$slave"
-    fi
-
-    if echo "$root_dev" | grep -q '^/dev/md'; then
-        md_name=$(basename "$root_dev")
-        slave=$(ls "/sys/block/$md_name/slaves/" 2>/dev/null | head -n1)
-        [ -n "$slave" ] && root_dev="/dev/$slave"
-    fi
-
-    dev_name=$(basename "$root_dev")
-
-    if echo "$dev_name" | grep -qE 'nvme[0-9]+n[0-9]+p[0-9]+'; then
-        disk_name=$(echo "$dev_name" | sed 's/p[0-9]*$//')
-    else
-        disk_name=$(echo "$dev_name" | sed 's/[0-9]*$//')
-    fi
-
-    if [ -b "/dev/$disk_name" ]; then
-        echo "/dev/$disk_name"
-    else
-        lsblk -dpno NAME | grep -vE 'loop|dm-|md' | head -n1
-    fi
-}
-
-disk=$(detect_disk)
-
-efi=
-esp=106
+efi=false
+[[ ! -d /sys/firmware/efi ]] || efi=true
+esp=512
 filesystem=ext4
-kernel=
-install=
-upgrade=
-kernel_params=
-architecture=
-force_efi_extra_removable=true
-grub_timeout=5
-dry_run=false
-apt_non_free_firmware=true
-apt_non_free=false
-apt_contrib=false
-apt_src=true
-
-[ -z "$architecture" ] && {
-    architecture=$(dpkg --print-architecture 2> /dev/null) || {
-        case $(uname -m) in
-            x86_64)  architecture=amd64 ;;
-            aarch64) architecture=arm64 ;;
-            i386)    architecture=i386  ;;
-            *)       err 'No "--architecture" specified'
-        esac
-    }
-}
-
-[ -z "$kernel" ] && kernel="linux-image-$architecture"
-
-non_free_firmware_available=false
-case $suite in
-    sid|unstable|trixie|testing)
-        non_free_firmware_available=true
-        ;;
-esac
-
-apt_components=main
-[ "$apt_contrib" = true ]              && apt_components="$apt_components contrib"
-[ "$apt_non_free" = true ]             && apt_components="$apt_components non-free"
-[ "$apt_non_free_firmware" = true ]    && apt_components="$apt_components non-free-firmware"
-
-apt_services=""
-
-installer_directory="/boot/debian-$suite"
-
-save_preseed='cat'
-[ "$dry_run" = false ] && {
-    [ "$(id -u)" -ne 0 ] && err 'root privilege is required'
-    rm -rf "$installer_directory"
-    mkdir -p "$installer_directory"
-    cd "$installer_directory"
-    save_preseed='tee -a preseed.cfg'
-}
-
-# ── 生成 preseed.cfg ─────────────────────
-$save_preseed << EOF
+kernel=linux-image-$architecture
+apt_contrib=false apt_non_free=false apt_src=true apt_services='' non_free_firmware_available=true apt_non_free_firmware=true
+upgrade=none force_efi_extra_removable=true kernel_params=''
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+cd "$work"
+save_preseed(){ cat >>preseed.cfg; }
+save_preseed <<EOF
 # Localization
 
 d-i debian-installer/language string en
@@ -179,28 +97,17 @@ d-i debian-installer/locale string en_US.UTF-8
 d-i keyboard-configuration/xkb-keymap select us
 
 # Network configuration
-
-d-i netcfg/choose_interface select $interface
+d-i netcfg/choose_interface select auto
 d-i netcfg/disable_autoconfig boolean true
-d-i netcfg/get_ipaddress string $(echo "$ip" | cut -d/ -f1)
-d-i netcfg/get_netmask string $(cidr_to_netmask "$ip")
-d-i netcfg/get_gateway string $gateway
+d-i netcfg/get_ipaddress string ${v4%/*}
+d-i netcfg/get_netmask string $mask
+d-i netcfg/get_gateway string $gw4
 d-i netcfg/get_nameservers string $dns
 d-i netcfg/confirm_static boolean true
-EOF
-
-hostname=$(cat /proc/sys/kernel/hostname)
-domain=$(cat /proc/sys/kernel/domainname)
-if [ "$domain" = '(none)' ]; then
-    domain=
-else
-    domain=" $domain"
-fi
-
-$save_preseed << EOF
-d-i netcfg/get_hostname string $hostname
-d-i netcfg/get_domain string$domain
-
+d-i netcfg/get_hostname string debian
+d-i netcfg/get_domain string
+d-i netcfg/hostname string debian
+d-i partman/early_command string sh /guard.sh || { sync; reboot -f; exit 1; }
 d-i hw-detect/load_firmware boolean true
 
 # Mirror settings
@@ -217,14 +124,14 @@ d-i mirror/udeb/suite string stable
 
 EOF
 
-$save_preseed << 'EOF'
+save_preseed << 'EOF'
 d-i passwd/root-login boolean true
 d-i passwd/make-user boolean false
 EOF
 
-echo "d-i passwd/root-password-crypted password $password_hash" | $save_preseed
+echo "d-i passwd/root-password-crypted password $password_hash" | save_preseed
 
-$save_preseed << EOF
+save_preseed << EOF
 
 # Clock and time zone setup
 
@@ -237,36 +144,29 @@ d-i clock-setup/ntp-server string $ntp
 
 d-i partman-auto/method string regular
 EOF
-
-if [ -n "$disk" ]; then
-    echo "d-i partman-auto/disk string $disk" | $save_preseed
-else
-    # shellcheck disable=SC2016
-    echo 'd-i partman/early_command string debconf-set partman-auto/disk "$(list-devices disk | head -n 1)"' | $save_preseed
-fi
-
-$save_preseed << 'EOF'
+    echo "d-i partman-auto/disk string $disk" | save_preseed
+save_preseed << 'EOF'
 d-i partman-partitioning/choose_label string gpt
 d-i partman-partitioning/default_label string gpt
 EOF
 
-echo "d-i partman/default_filesystem string $filesystem" | $save_preseed
+echo "d-i partman/default_filesystem string $filesystem" | save_preseed
 
 [ -z "$efi" ] && {
     efi=false
     [ -d /sys/firmware/efi ] && efi=true
 }
 
-$save_preseed << 'EOF'
+save_preseed << 'EOF'
 d-i partman-auto/expert_recipe string \
     naive :: \
 EOF
 
 if [ "$efi" = true ]; then
-    $save_preseed << EOF
+    save_preseed << EOF
         $esp $esp $esp free \\
 EOF
-    $save_preseed << 'EOF'
+    save_preseed << 'EOF'
             $iflabel{ gpt } \
             $reusemethod{ } \
             method{ efi } \
@@ -274,7 +174,7 @@ EOF
         . \
 EOF
 else
-    $save_preseed << 'EOF'
+    save_preseed << 'EOF'
         1 1 1 free \
             $iflabel{ gpt } \
             $reusemethod{ } \
@@ -283,7 +183,7 @@ else
 EOF
 fi
 
-$save_preseed << 'EOF'
+save_preseed << 'EOF'
         1075 1076 -1 $default_filesystem \
             method{ format } \
             format{ } \
@@ -294,10 +194,10 @@ $save_preseed << 'EOF'
 EOF
 
 if [ "$efi" = true ]; then
-    echo 'd-i partman-efi/non_efi_system boolean true' | $save_preseed
+    echo 'd-i partman-efi/non_efi_system boolean true' | save_preseed
 fi
 
-$save_preseed << EOF
+save_preseed << EOF
 d-i partman-auto/choose_recipe select naive
 d-i partman-basicfilesystems/no_swap boolean false
 d-i partman-partitioning/confirm_write_new_label boolean true
@@ -319,118 +219,256 @@ d-i apt-setup/services-select multiselect $apt_services
 EOF
 
 [ "$non_free_firmware_available" = true ] && \
-    echo "d-i apt-setup/non-free-firmware boolean $apt_non_free_firmware" | $save_preseed
+    echo "d-i apt-setup/non-free-firmware boolean $apt_non_free_firmware" | save_preseed
 
-$save_preseed << 'EOF'
+save_preseed << 'EOF'
 
 # Package selection
 
 tasksel tasksel/first multiselect ssh-server
 EOF
 
-install="$install ca-certificates libpam-systemd wget curl screen cron zip unzip tar vnstat nftables dnsutils sudo"
+install="openssh-server systemd-resolved ca-certificates iproute2 curl wget sudo"
 
-[ -n "$install" ] && echo "d-i pkgsel/include string $install" | $save_preseed
-[ -n "$upgrade" ]  && echo "d-i pkgsel/upgrade select $upgrade"  | $save_preseed
+[ -n "$install" ] && echo "d-i pkgsel/include string $install" | save_preseed
+[ -n "$upgrade" ]  && echo "d-i pkgsel/upgrade select $upgrade"  | save_preseed
 
-$save_preseed << 'EOF'
+save_preseed << 'EOF'
 popularity-contest popularity-contest/participate boolean false
 
 # Boot loader installation
 
 EOF
 
-if [ -n "$disk" ]; then
-    echo "d-i grub-installer/bootdev string $disk" | $save_preseed
-else
-    echo 'd-i grub-installer/bootdev string default' | $save_preseed
-fi
-
+    echo "d-i grub-installer/bootdev string $disk" | save_preseed
 [ "$force_efi_extra_removable" = true ] && \
-    echo 'd-i grub-installer/force-efi-extra-removable boolean true' | $save_preseed
+    echo 'd-i grub-installer/force-efi-extra-removable boolean true' | save_preseed
 [ -n "$kernel_params" ] && \
-    echo "d-i debian-installer/add-kernel-opts string$kernel_params" | $save_preseed
+    echo "d-i debian-installer/add-kernel-opts string$kernel_params" | save_preseed
 
-$save_preseed << 'EOF'
+save_preseed << 'EOF'
 
 # Finishing up the installation
 
 d-i finish-install/reboot_in_progress note
 EOF
-
-late_command="in-target sh -c \"sed -i 's/^#\\?Port .*/Port $ssh_port/' /etc/ssh/sshd_config; sed -i 's/^#\\?PermitRootLogin .*/PermitRootLogin yes/' /etc/ssh/sshd_config\""
-echo "d-i preseed/late_command string $late_command" | $save_preseed
-
-# ── 下载安装程序（固定使用 stable 版） ──
-save_grub_cfg='cat'
-[ "$dry_run" = false ] && {
-    # ★ 核心修复：无论目标是什么版本，始终用 stable 安装程序引导
-    base_url="http://deb.debian.org/debian/dists/stable/main/installer-${architecture}/current/images/netboot/debian-installer/${architecture}"
-
-    download "$base_url/linux" linux
-    download "$base_url/initrd.gz" initrd.gz
-
-    gzip -d initrd.gz
-    echo preseed.cfg | cpio -o -H newc -A -F initrd
-    gzip -1 initrd
-
-    mkdir -p /etc/default/grub.d
-    tee /etc/default/grub.d/zz-debi.cfg 1>&2 << EOF
-GRUB_DEFAULT=debi
-GRUB_TIMEOUT=$grub_timeout
-GRUB_TIMEOUT_STYLE=menu
+echo 'd-i preseed/late_command string sh /finish.sh || { sleep 3; sh /finish.sh; }' >>preseed.cfg
+hook=var/lib/dpkg/info/netcfg.postinst
+if [[ $special == 1 ]]; then
+ mkdir -p var/lib/dpkg/info
+ cat >"$hook" <<EOF
+#!/bin/sh
+set -e
+setup_network() {
+ nic=
+ for f in /sys/class/net/*/address; do
+  if grep -qx '$mac' "\$f"; then nic=\${f%/address}; nic=\${nic##*/}; fi
+ done
+ test -n "\$nic" || return 1
+ ip link set dev "\$nic" up || return 1
+ ip -4 addr add "$v4" dev "\$nic" || ip -4 addr show dev "\$nic" | grep -Fq "inet $v4 " || return 1
+ ip route add "$gw4/32" dev "\$nic" || ip route show | grep -Fq "$gw4 dev \$nic" || return 1
+ ip route add default via "$gw4" dev "\$nic" || ip route show | grep -Fq "default via $gw4 dev \$nic" || return 1
+ echo 'nameserver $dns' >/etc/resolv.conf || return 1
+ echo debian >/etc/hostname
+ hostname debian
+}
+setup_network || { reboot -f; exit 1; }
 EOF
-
-    if command_exists update-grub; then
-        grub_cfg=/boot/grub/grub.cfg
-        update-grub
-    elif command_exists grub2-mkconfig; then
-        tmp=$(mktemp)
-        grep -vF zz_debi /etc/default/grub > "$tmp"
-        cat "$tmp" > /etc/default/grub
-        rm "$tmp"
-        # shellcheck disable=SC2016
-        echo 'zz_debi=/etc/default/grub.d/zz-debi.cfg; if [ -f "$zz_debi" ]; then . "$zz_debi"; fi' >> /etc/default/grub
-        grub_cfg=/boot/grub2/grub.cfg
-        [ -d /sys/firmware/efi ] && grub_cfg=/boot/efi/EFI/*/grub.cfg
-        grub2-mkconfig -o "$grub_cfg"
-    elif command_exists grub-mkconfig; then
-        tmp=$(mktemp)
-        grep -vF zz_debi /etc/default/grub > "$tmp"
-        cat "$tmp" > /etc/default/grub
-        rm "$tmp"
-        # shellcheck disable=SC2016
-        echo 'zz_debi=/etc/default/grub.d/zz-debi.cfg; if [ -f "$zz_debi" ]; then . "$zz_debi"; fi' >> /etc/default/grub
-        grub_cfg=/boot/grub/grub.cfg
-        grub-mkconfig -o "$grub_cfg"
-    else
-        err 'Could not find "update-grub" or "grub2-mkconfig" or "grub-mkconfig" command'
-    fi
-
-    save_grub_cfg="tee -a $grub_cfg"
+ chmod 755 "$hook"
+ sh -n "$hook"
+fi
+cat >guard.sh <<EOF
+set -e
+test "\$(list-devices disk)" = "$disk"
+test "\$(cat /sys/class/block/${disk##*/}/size)" = "$(cat /sys/class/block/${disk##*/}/size)"
+nic=
+for f in /sys/class/net/*/address; do
+ if grep -qx '$mac' "\$f"; then nic=\${f%/address}; nic=\${nic##*/}; fi
+done
+test -n "\$nic"
+ip -4 addr show dev "\$nic" | grep -Fq 'inet $v4 '
+ip -4 route show | grep -Fq "default via $gw4 dev \$nic"
+for n in 1 2 3; do
+ if wget -O /tmp/sid-release http://deb.debian.org/debian/dists/sid/Release && grep -qx 'Codename: sid' /tmp/sid-release; then exit 0; fi
+ sleep 3
+done
+exit 1
+EOF
+cat >sid.network <<EOF
+[Match]
+MACAddress=$mac
+[Network]
+Address=$v4
+DNS=$dns
+IPv6AcceptRA=yes
+LinkLocalAddressing=ipv6
+EOF
+if [[ $special == 1 ]]; then
+ cat >>sid.network <<EOF
+[Route]
+Destination=$gw4/32
+Scope=link
+EOF
+fi
+cat >>sid.network <<EOF
+[Route]
+Destination=0.0.0.0/0
+Gateway=$gw4
+GatewayOnLink=yes
+EOF
+if [[ -n $v6 ]]; then
+ cat >>sid.network <<EOF
+[Address]
+Address=$v6
+[Route]
+Destination=::/0
+Gateway=$gw6
+GatewayOnLink=yes
+Metric=512
+EOF
+fi
+cat >finish.sh <<'FINISH'
+#!/bin/sh
+# Run inside Debian Installer with the new system mounted at /target.
+set -eu
+umask 022
+test -s /target/etc/debian_version && test -s /sid.network || {
+ echo 'Missing installed Debian system or installer network configuration.' >&2
+ exit 1
 }
-
-mkrelpath=$installer_directory
-[ "$dry_run" = true ] && mkrelpath=/boot
-installer_directory=$(grub-mkrelpath "$mkrelpath" 2> /dev/null) ||
-installer_directory=$(grub2-mkrelpath "$mkrelpath" 2> /dev/null) || {
-    err 'Could not find "grub-mkrelpath" or "grub2-mkrelpath" command'
+log=/target/var/log/sid-finish.log
+mkdir -p /target/var/log
+step=start
+report() {
+ rc=$?
+ if [ "$rc" != 0 ]; then
+  echo "Failed at $step (exit $rc). See $log" >&3
+  echo "Failed at $step (exit $rc)"
+ else
+  echo "Configuration checks passed. See $log" >&3
+ fi
 }
-[ "$dry_run" = true ] && installer_directory="$installer_directory/debian-$suite"
+exec 3>&2
+exec >>"$log" 2>&1
+trap report EXIT
+set -x
+step=network
+grep -q '^MACAddress=' /sid.network
+grep -q '^Address=' /sid.network
+grep -q '^Gateway=' /sid.network
+mkdir -p /target/etc/systemd/network /target/etc/network /target/etc/ssh/sshd_config.d
+cp /sid.network /target/etc/systemd/network/05-sid.network
+chmod 644 /target/etc/systemd/network/05-sid.network
+step=ssh-config
+test -x /target/usr/sbin/sshd
+printf '%s\n' 'Port 122' 'PermitRootLogin yes' 'PasswordAuthentication yes' >/target/etc/ssh/sshd_config.d/00-sid.conf
+test -x /target/usr/bin/timeout
+step=services
+enable_unit() {
+ unit=$1
+ base=/usr/lib/systemd/system
+ test -f "/target$base/$unit" || base=/lib/systemd/system
+ test -f "/target$base/$unit" || return 1
+ wants=/target/etc/systemd/system/multi-user.target.wants
+ mkdir -p "$wants" || return 1
+ ln -sf "$base/$unit" "$wants/$unit" || return 1
+ test "$(readlink "$wants/$unit")" = "$base/$unit"
+}
+enable_unit ssh.service
+enable_unit systemd-networkd.service
+printf 'auto lo\niface lo inet loopback\n' >/target/etc/network/interfaces
+if ! chroot /target /usr/bin/timeout -k 5 30 /usr/bin/systemctl --no-reload enable systemd-resolved.service; then
+ step=dns-fallback
+ dns=$(sed -n 's/^DNS=//p' /sid.network | head -n1)
+ test -n "$dns"
+ printf 'nameserver %s\n' "$dns" >/target/etc/resolv.conf.sid
+ mv -f /target/etc/resolv.conf.sid /target/etc/resolv.conf
+fi
+step=host-keys
+mkdir -p /target/run/sshd
+chmod 755 /target/run/sshd
+chroot /target /usr/bin/timeout -k 5 120 /usr/bin/ssh-keygen -A
+step=sshd-test
+chroot /target /usr/bin/timeout -k 5 30 /usr/sbin/sshd -t
+chroot /target /usr/bin/timeout -k 5 30 /bin/sh -c '/usr/sbin/sshd -T > /run/sid-sshd-effective'
+for key in 'port 122' 'permitrootlogin yes' 'passwordauthentication yes'; do
+ grep -Fixq "$key" /target/run/sid-sshd-effective
+done
+step=root-account
+awk -F: '$1=="root" && $2 ~ /^[$]/ {ok=1} END {exit !ok}' /target/etc/shadow
+step=complete
+sync
+FINISH
+for s in guard.sh finish.sh; do sh -n "$s"; done
+fetch(){
+ for delay in 1 2 4 8; do
+  if curl --proto '=https' --connect-timeout 12 --max-time 240 -fsSL "$1" -o "$2.part" && [[ -s $2.part ]]; then
+   mv "$2.part" "$2"; return
+  fi
+  sleep "$delay"
+ done
+ err "Download failed: $1"
+}
+base=https://deb.debian.org/debian
+fetch "$base/dists/sid/Release" Release
+grep -qx 'Codename: sid' Release
+images=$base/dists/stable/main/installer-$architecture/current/images
+rel=netboot/debian-installer/$architecture
+fetch "$images/SHA256SUMS" sums
+for f in linux initrd.gz; do
+ hash=$(awk -v path="./$rel/$f" '$2==path {print $1}' sums)
+ [[ $hash =~ ^[0-9a-f]{64}$ ]] || err "No checksum for $f"
+ fetch "$images/$rel/$f" "$f"
+ echo "$hash  $f" | sha256sum -c -
+done
+gzip -dc initrd.gz >initrd
+members=(preseed.cfg guard.sh finish.sh sid.network)
+if [[ $special == 1 ]]; then
+ cpio -it <initrd >original-files
+ grep -Eq "^(\\./)?var/lib/dpkg/info/netcfg[.]postinst$" original-files || err 'Unknown installer network layout'
+ members+=("$hook")
+fi
+printf '%s\n' "${members[@]}" | cpio -o -H newc -A -F initrd
+cpio -it <initrd >files
+for f in "${members[@]}"; do grep -Fxq "$f" files; done
+gzip -1c initrd >initrd.gz
+gzip -t initrd.gz
+dir=/boot/sid-once
+[[ ! -e $dir ]] || err "$dir already exists"
+(( $(df -Pk /boot | awk 'END{print $4}') > $(du -ck linux initrd.gz | awk 'END{print $1}') + 32768 )) || err '/boot has insufficient free space'
+if [[ $mode == check ]]; then echo 'Checks passed. Boot settings unchanged.'; exit 0; fi
+echo "WARNING: Rebooting automatically for a destructive Debian sid installation on $disk."
+armed=no
+cleanup(){
+ if [[ $armed == yes ]]; then
+  grub-editenv - unset next_entry || echo 'WARNING: Check GRUB before reboot!' >&2
+ fi
+ rm -rf -- "$work"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 
-kernel_params="$kernel_params lowmem/low=1"
-initrd="$installer_directory/initrd.gz"
-
-$save_grub_cfg 1>&2 << EOF
-menuentry 'Debian Installer' --id debi {
-    insmod part_msdos
-    insmod part_gpt
-    insmod ext2
-    insmod xfs
-    insmod btrfs
-    linux $installer_directory/linux $kernel_params
-    initrd $initrd
+mkdir "$dir"
+cp linux initrd.gz "$dir/"
+path=$(grub-mkrelpath "$dir")
+[[ $path =~ ^/[a-zA-Z0-9_/-]+$ ]] || err 'Unexpected GRUB path'
+cat >entry <<EOF
+menuentry 'Debian sid installer' --id sid-once {
+    search --no-floppy --fs-uuid --set=root $uuid
+    linux $path/linux auto=true priority=critical interface=auto BOOTIF=01-${mac//:/-}
+    initrd $path/initrd.gz
 }
 EOF
-
-reboot
+grub-script-check entry
+cp entry /boot/grub/custom.cfg
+cmp linux "$dir/linux"
+cmp initrd.gz "$dir/initrd.gz"
+armed=yes
+grub-reboot sid-once
+grub-editenv - list | grep -qx 'next_entry=sid-once'
+sync
+reboot || err 'Reboot failed'
+armed=no
+}
+main "$@"
